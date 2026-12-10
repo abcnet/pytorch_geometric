@@ -2,6 +2,8 @@ import pytest
 import torch
 
 import torch_geometric.typing
+from torch_geometric.explain import Explainer, GNNExplainer
+from torch_geometric.explain.algorithm.utils import clear_masks, set_masks
 from torch_geometric.nn import FastRGCNConv, RGCNConv
 from torch_geometric.testing import is_full_test, withCUDA, withDevice
 from torch_geometric.typing import SparseTensor
@@ -44,6 +46,84 @@ def test_rgcn_conv_equality(conf, device):
         out1 = conv1(None, edge_index, edge_type)
         out2 = conv2(None, edge_index, edge_type)
         assert torch.allclose(out1, out2, atol=1e-2)
+
+
+@pytest.mark.parametrize('conf', confs)
+@pytest.mark.parametrize('featureless', [False, True])
+def test_rgcn_conv_explain(conf, featureless):
+    num_bases, num_blocks = conf
+    if featureless and num_blocks is not None:
+        pytest.skip("Block-diagonal decomposition needs continuous features")
+
+    x = None if featureless else torch.randn(4, 4)
+    edge_index = torch.tensor([
+        [0, 1, 1, 2, 2, 3, 3],
+        [0, 0, 1, 0, 1, 1, 2],
+    ])
+    edge_type = torch.tensor([0, 1, 1, 0, 2, 1, 0])  # Relation 3 is empty.
+    num_edges = edge_index.size(1)
+
+    conv = RGCNConv(4, 8, 4, num_bases, num_blocks, aggr='sum')
+    out = conv(x, edge_index, edge_type)
+
+    def masked_out(edge_mask):
+        set_masks(conv, edge_mask, edge_index, apply_sigmoid=False)
+        try:
+            return conv(x, edge_index, edge_type)
+        finally:
+            clear_masks(conv)
+
+    assert torch.allclose(masked_out(torch.ones(num_edges)), out, atol=1e-6)
+
+    # A mask of zeros gives the output without any edges:
+    expected = conv(x, edge_index[:, :0], edge_type[:0])
+    assert torch.allclose(masked_out(torch.zeros(num_edges)), expected,
+                          atol=1e-6)
+
+    # A one-hot mask keeps exactly the selected edge:
+    for e in range(num_edges):
+        edge_mask = torch.zeros(num_edges)
+        edge_mask[e] = 1.0
+        expected = conv(x, edge_index[:, [e]], edge_type[[e]])
+        assert torch.allclose(masked_out(edge_mask), expected, atol=1e-6)
+
+    # Every edge receives a gradient:
+    edge_mask = torch.full((num_edges, ), 0.5, requires_grad=True)
+    masked_out(edge_mask).pow(2).sum().backward()
+    assert edge_mask.grad is not None and bool((edge_mask.grad != 0).all())
+
+    # The layer works as before once the masks are cleared:
+    assert torch.equal(conv(x, edge_index, edge_type), out)
+
+
+def test_rgcn_conv_gnn_explainer():
+    class Net(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv1 = RGCNConv(4, 8, 3)
+            self.conv2 = RGCNConv(8, 1, 3)
+
+        def forward(self, x, edge_index, edge_type):
+            x = self.conv1(x, edge_index, edge_type).relu()
+            return self.conv2(x, edge_index, edge_type)
+
+    x = torch.randn(4, 4)
+    edge_index = torch.tensor([
+        [0, 1, 1, 2, 2, 3, 3],
+        [0, 0, 1, 0, 1, 1, 2],
+    ])
+    edge_type = torch.tensor([0, 1, 1, 0, 2, 1, 0])
+
+    explainer = Explainer(
+        model=Net(),
+        algorithm=GNNExplainer(epochs=2),
+        explanation_type='model',
+        edge_mask_type='object',
+        model_config=dict(mode='regression', task_level='node',
+                          return_type='raw'),
+    )
+    explanation = explainer(x, edge_index, edge_type=edge_type, index=0)
+    assert explanation.edge_mask.size() == (edge_index.size(1), )
 
 
 @withCUDA

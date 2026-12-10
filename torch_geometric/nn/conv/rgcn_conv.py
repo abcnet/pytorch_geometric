@@ -116,6 +116,9 @@ class RGCNConv(MessagePassing):
         self.num_blocks = num_blocks
         self.is_sorted = is_sorted
 
+        # The relation of the current `propagate` call (in explain mode only):
+        self._explain_edge_type_mask: Optional[Tensor] = None
+
         if isinstance(in_channels, int):
             in_channels = (in_channels, in_channels)
         self.in_channels_l = in_channels[0]
@@ -197,6 +200,10 @@ class RGCNConv(MessagePassing):
             edge_type = edge_index.storage.value()
         assert edge_type is not None
 
+        explain = False
+        if not torch.jit.is_scripting():
+            explain = bool(self.explain)
+
         # propagate_type: (x: Tensor, edge_type_ptr: OptTensor)
         out = torch.zeros(x_r.size(0), self.out_channels, device=x_r.device)
 
@@ -213,7 +220,7 @@ class RGCNConv(MessagePassing):
                                  'for non-continuous input features.')
 
             for i in range(self.num_relations):
-                tmp = masked_edge_index(edge_index, edge_type == i)
+                tmp = self._relation_edge_index(edge_index, edge_type, i)
                 h = self.propagate(tmp, x=x_l, edge_type_ptr=None, size=size)
                 h = h.view(-1, weight.size(1), weight.size(2))
                 h = torch.einsum('abc,bcd->abd', h, weight[i])
@@ -240,10 +247,12 @@ class RGCNConv(MessagePassing):
                 assert self._use_segment_matmul_heuristic_output is not None
                 use_segment_matmul = self._use_segment_matmul_heuristic_output
 
+            # Explanations use the relation loop below, since sorting the
+            # edges by type would change the order of the edge mask:
             if (use_segment_matmul and torch_geometric.typing.WITH_SEGMM
                     and not is_compiling() and self.num_bases is None
                     and x_l.is_floating_point()
-                    and isinstance(edge_index, Tensor)):
+                    and isinstance(edge_index, Tensor) and not explain):
 
                 if not self.is_sorted:
                     if (edge_type[1:] < edge_type[:-1]).any():
@@ -255,7 +264,7 @@ class RGCNConv(MessagePassing):
                                      edge_type_ptr=edge_type_ptr, size=size)
             else:
                 for i in range(self.num_relations):
-                    tmp = masked_edge_index(edge_index, edge_type == i)
+                    tmp = self._relation_edge_index(edge_index, edge_type, i)
 
                     if not torch.is_floating_point(x_r):
                         out = out + self.propagate(
@@ -269,6 +278,9 @@ class RGCNConv(MessagePassing):
                                            size=size)
                         out = out + (h @ weight[i])
 
+        if not torch.jit.is_scripting():
+            self._explain_edge_type_mask = None
+
         root = self.root
         if root is not None:
             if not torch.is_floating_point(x_r):
@@ -280,6 +292,36 @@ class RGCNConv(MessagePassing):
             out = out + self.bias
 
         return out
+
+    def _relation_edge_index(self, edge_index: Adj, edge_type: Tensor,
+                             i: int) -> Adj:
+        # Returns the edges of relation `i`. In explain mode, also remembers
+        # which edges these are, so that `explain_message` can select the
+        # matching entries of the edge mask:
+        edge_type_mask = edge_type == i
+        if not torch.jit.is_scripting():
+            if self.explain:
+                self._explain_edge_type_mask = edge_type_mask
+        return masked_edge_index(edge_index, edge_type_mask)
+
+    def explain_message(self, inputs: Tensor,
+                        dim_size: Optional[int]) -> Tensor:
+        # `propagate` runs once per relation on a subset of the edges, while
+        # the edge mask holds one entry per edge in `edge_index`. Select the
+        # entries of the current relation before applying the mask:
+        edge_type_mask = getattr(self, '_explain_edge_type_mask', None)
+        edge_mask = self._edge_mask
+        if edge_type_mask is None or edge_mask is None:
+            return super().explain_message(inputs, dim_size)
+
+        if self._apply_sigmoid:
+            edge_mask = edge_mask.sigmoid()
+        edge_mask = edge_mask[edge_type_mask]
+        assert inputs.size(self.node_dim) == edge_mask.size(0)
+
+        size = [1] * inputs.dim()
+        size[self.node_dim] = -1
+        return inputs * edge_mask.view(size)
 
     def message(self, x_j: Tensor, edge_type_ptr: OptTensor) -> Tensor:
         if (torch_geometric.typing.WITH_SEGMM and not is_compiling()

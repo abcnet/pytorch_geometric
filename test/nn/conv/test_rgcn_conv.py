@@ -46,6 +46,26 @@ def test_rgcn_conv_equality(conf, device):
         assert torch.allclose(out1, out2, atol=1e-2)
 
 
+def test_fast_rgcn_conv_explain_after_rgcn_conv():
+    # Building `RGCNConv` first must not break explaining `FastRGCNConv`:
+    x = torch.randn(4, 4)
+    edge_index = torch.tensor([
+        [0, 1, 1, 2, 2, 3],
+        [0, 0, 1, 0, 1, 1],
+    ])
+    edge_type = torch.tensor([0, 1, 1, 0, 0, 1])
+
+    RGCNConv(4, 8, 2)(x, edge_index, edge_type)
+    conv = FastRGCNConv(4, 8, 2)
+    out = conv(x, edge_index, edge_type)
+
+    conv.explain = True
+    conv._edge_mask = torch.ones(edge_index.size(1))
+    conv._apply_sigmoid = False
+    assert torch.allclose(conv(x, edge_index, edge_type), out, atol=1e-6)
+    conv.explain = False
+
+
 @withCUDA
 @pytest.mark.parametrize('cls', classes)
 @pytest.mark.parametrize('conf', confs)

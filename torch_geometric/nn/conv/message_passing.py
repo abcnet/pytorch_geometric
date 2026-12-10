@@ -923,6 +923,17 @@ class MessagePassing(torch.nn.Module):
 
     # TorchScript Support #####################################################
 
+    def _get_orig_method(self, name: str) -> Callable:
+        # Returns the non-compiled `propagate` or `edge_updater` method of the
+        # class. If the class inherits the attribute from a parent class whose
+        # template was already compiled, the inherited attribute is the
+        # parent's compiled method (with the parent's signature), so we use
+        # the parent's original method instead:
+        method = getattr(self.__class__, name)
+        if method is getattr(self.__class__, f'_jinja_{name}', None):
+            method = getattr(self.__class__, f'_orig_{name}')
+        return method
+
     def _set_jittable_templates(self, raise_on_error: bool = False) -> None:
         root_dir = osp.dirname(osp.realpath(__file__))
         jinja_prefix = f'{self.__module__}_{self.__class__.__name__}'
@@ -953,7 +964,8 @@ class MessagePassing(torch.nn.Module):
                     fuse=self.fuse,
                 )
 
-                self.__class__._orig_propagate = self.__class__.propagate
+                self.__class__._orig_propagate = self._get_orig_method(
+                    'propagate')
                 self.__class__._jinja_propagate = module.propagate
 
                 self.__class__.propagate = module.propagate
@@ -961,8 +973,9 @@ class MessagePassing(torch.nn.Module):
             except Exception as e:  # pragma: no cover
                 if raise_on_error:
                     raise e
-                self.__class__._orig_propagate = self.__class__.propagate
-                self.__class__._jinja_propagate = self.__class__.propagate
+                orig_propagate = self._get_orig_method('propagate')
+                self.__class__._orig_propagate = orig_propagate
+                self.__class__._jinja_propagate = orig_propagate
 
         # Optimize `edge_updater()` via `*.jinja` templates (if implemented):
         if (self.inspector.implements('edge_update')
@@ -986,7 +999,8 @@ class MessagePassing(torch.nn.Module):
                         'edge_update'),
                 )
 
-                self.__class__._orig_edge_updater = self.__class__.edge_updater
+                self.__class__._orig_edge_updater = self._get_orig_method(
+                    'edge_updater')
                 self.__class__._jinja_edge_updater = module.edge_updater
 
                 self.__class__.edge_updater = module.edge_updater
@@ -994,9 +1008,9 @@ class MessagePassing(torch.nn.Module):
             except Exception as e:  # pragma: no cover
                 if raise_on_error:
                     raise e
-                self.__class__._orig_edge_updater = self.__class__.edge_updater
-                self.__class__._jinja_edge_updater = (
-                    self.__class__.edge_updater)
+                orig_edge_updater = self._get_orig_method('edge_updater')
+                self.__class__._orig_edge_updater = orig_edge_updater
+                self.__class__._jinja_edge_updater = orig_edge_updater
 
     def _get_propagate_signature(self) -> Signature:
         param_dict = self.inspector.get_params_from_method_call(

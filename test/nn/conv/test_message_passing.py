@@ -649,6 +649,73 @@ def test_explain_message():
     assert torch.allclose(out1, out2)
 
 
+class MyParentConv(MessagePassing):
+    def __init__(self):
+        super().__init__(aggr='add')
+
+    def forward(self, x: Tensor, edge_index: Adj) -> Tensor:
+        # edge_updater_type: (x: Tensor)
+        alpha = self.edge_updater(edge_index, x=x)
+        # propagate_type: (x: Tensor, alpha: Tensor)
+        return self.propagate(edge_index, x=x, alpha=alpha)
+
+    def edge_update(self, x_j: Tensor) -> Tensor:
+        return x_j.sum(dim=-1)
+
+    def message(self, x_j: Tensor, alpha: Tensor) -> Tensor:
+        return alpha.view(-1, 1) * x_j
+
+
+class MyChildConv(MyParentConv):
+    # Changes the signature of `edge_updater` and adds a `propagate` argument:
+    def forward(self, x: Tensor, edge_index: Adj,
+                edge_weight: Tensor) -> Tensor:
+        # edge_updater_type: (x: Tensor, edge_weight: Tensor)
+        alpha = self.edge_updater(edge_index, x=x, edge_weight=edge_weight)
+        # propagate_type: (x: Tensor, alpha: Tensor, edge_weight: Tensor)
+        return self.propagate(edge_index, x=x, alpha=alpha,
+                              edge_weight=edge_weight)
+
+    def edge_update(self, x_j: Tensor, edge_weight: Tensor) -> Tensor:
+        return edge_weight * x_j.sum(dim=-1)
+
+    def message(self, x_j: Tensor, alpha: Tensor,
+                edge_weight: Tensor) -> Tensor:
+        return (alpha * edge_weight).view(-1, 1) * x_j
+
+
+def test_subclass_of_compiled_conv():
+    x = torch.randn(4, 8)
+    edge_index = torch.tensor([[0, 1, 2, 3], [0, 0, 1, 1]])
+    edge_weight = torch.rand(4)
+
+    # Compile the templates of the parent class before the ones of the child:
+    MyParentConv()(x, edge_index)
+    conv = MyChildConv()
+
+    # The child must not store the parent's compiled methods as its originals:
+    assert MyChildConv._orig_propagate is MessagePassing.propagate
+    assert MyChildConv._orig_edge_updater is MessagePassing.edge_updater
+
+    out = conv(x, edge_index, edge_weight)
+    row, col = edge_index
+    alpha = edge_weight * x[row].sum(dim=-1)
+    msg = (alpha * edge_weight).view(-1, 1) * x[row]
+    expected = scatter(msg, col, dim=0, dim_size=4, reduce='sum')
+    assert torch.allclose(out, expected, atol=1e-6)
+
+    # Explainability switches to the original `propagate`:
+    conv.explain = True
+    conv._edge_mask = torch.ones(4)
+    conv._apply_sigmoid = False
+    assert torch.allclose(conv(x, edge_index, edge_weight), out, atol=1e-6)
+    conv.explain = False
+
+    # Decomposed layers switch to the original `propagate` as well:
+    conv.decomposed_layers = 2
+    assert torch.allclose(conv(x, edge_index, edge_weight), out, atol=1e-6)
+
+
 class MyAggregatorConv(MessagePassing):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
